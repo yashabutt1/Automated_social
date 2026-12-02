@@ -2,12 +2,17 @@ name: Love Lens approval poll
 
 # Posts your Telegram Approve taps to Facebook. This is a LONG-RUNNING poller: each
 # run long-polls Telegram continuously for ~5.5 hours so a tap is caught and posted
-# within seconds — not a quick check that almost never overlaps a tap. The cron keeps
-# a fresh run queued behind the active one, so coverage is effectively 24/7. Public
-# repo => unlimited Actions minutes, so a mostly-idle long poll is free.
+# within seconds.
+#
+# COVERAGE = SELF-CHAINING: each run dispatches the NEXT run as its final step, which
+# queues behind it (concurrency lock) and starts the instant this one ends → truly
+# continuous ~24/7 coverage. We do NOT rely on the schedule: GitHub throttles free
+# scheduled crons to only ~2-3 starts/day, leaving ~13h dead zones where an approval
+# tapped during the gap never got caught. The cron below is only a safety net to
+# restart the chain if a run is ever hard-killed before it can dispatch the next.
 on:
   schedule:
-    - cron: "*/15 * * * *"   # keeps a run queued behind the active one (GitHub may delay these)
+    - cron: "0 * * * *"      # BACKUP ONLY (hourly): recovers the chain if a run dies before self-dispatch
   workflow_dispatch: {}
 
 # Its OWN group (NOT shared with generate): the poll never writes pending.json, so it
@@ -18,6 +23,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: write           # the poll self-dispatches the next run (continuous coverage)
 
 jobs:
   poll:
@@ -52,3 +58,13 @@ jobs:
           # AFTER this job started are still approvable.
           PENDING_URL: "https://raw.githubusercontent.com/yashabutt1/Automated_social/main/pending.json"
         run: python approve_poll.py
+
+      - name: Chain the next poll run (continuous coverage)
+        if: always()          # run even if the poll step errored, so the chain never breaks
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Queue the next run NOW. It waits on the concurrency lock while this run is
+          # still finishing, then starts immediately — so there is no coverage gap. The
+          # lovelens-poll group caps this at one running + one queued, so runs never pile up.
+          gh workflow run lovelens-poll.yml --ref "${{ github.ref_name }}" || echo "self-dispatch failed; hourly cron will recover"
