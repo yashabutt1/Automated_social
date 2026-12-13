@@ -50,6 +50,7 @@ def main():
     state = _load()
     items = state["items"]
     n = 0
+    failed = 0  # items we couldn't send even after notify's retries
 
     # All image cards (quote/paragraph cards, engagement prompts, reflections) live
     # in cards/ and post as photos.
@@ -61,7 +62,12 @@ def main():
                 continue
             cb = f"{day_dir.name}/{section}/{fname}"
             caption = c.get("caption") or c.get("line") or c.get("prompt") or ""
-            payload = notify.send_photo(f, f"{prefix}{caption}", cb)
+            try:
+                payload = notify.send_photo(f, f"{prefix}{caption}", cb)
+            except Exception as exc:
+                failed += 1
+                print(f"  skip card {cb}: {exc}")
+                continue
             items[cb] = {"type": "card", "caption": caption, "file_id": _photo_fid(payload)}
             n += 1
 
@@ -71,14 +77,24 @@ def main():
         if not fname or not f.exists():
             continue
         cb = f"{day_dir.name}/reels/{fname}"
-        payload = notify.send_video(f, f"🎬 {r.get('caption','')}", cb)
+        try:
+            payload = notify.send_video(f, f"🎬 {r.get('caption','')}", cb)
+        except Exception as exc:
+            failed += 1
+            print(f"  skip reel {cb}: {exc}")
+            continue
         items[cb] = {"type": "reel", "caption": r.get("caption", ""), "file_id": _video_fid(payload)}
         n += 1
 
     for p in cap.get("products", []):
         asin = p.get("asin") or p.get("url", "")[-12:]
         cb = f"{day_dir.name}/products/{asin}"
-        notify.send_message(f"🛍️ {p.get('tg_text', p.get('caption',''))}", cb)
+        try:
+            notify.send_message(f"🛍️ {p.get('tg_text', p.get('caption',''))}", cb)
+        except Exception as exc:
+            failed += 1
+            print(f"  skip product {cb}: {exc}")
+            continue
         items[cb] = {"type": "product",
                      "fb_message": p.get("fb_message", p.get("caption", "")),
                      "url": p.get("url", "")}
@@ -91,7 +107,12 @@ def main():
             pass
 
     _save(state)
-    print(f"queued {n} item(s) to Telegram; {len(items)} total pending")
+    print(f"queued {n} item(s) to Telegram; {len(items)} total pending; {failed} failed")
+    # A single flaky upload shouldn't fail the whole run (and email you) — we queued the
+    # rest and saved state. Only hard-fail if NOTHING went through despite having items,
+    # which points at a real problem (bad token, Telegram down) worth surfacing.
+    if failed and n == 0:
+        raise RuntimeError(f"all {failed} item(s) failed to send to Telegram")
 
 
 if __name__ == "__main__":

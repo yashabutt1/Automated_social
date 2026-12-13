@@ -2,6 +2,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 import requests
@@ -11,12 +12,55 @@ import config
 
 load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env")
 
+# Transient network errors to ride out — e.g. "Connection reset by peer" (errno 104)
+# mid-upload, which was crashing whole generate runs when a reel upload hiccupped.
+_RETRIABLE = (
+    requests.exceptions.ConnectionError,
+    requests.exceptions.Timeout,
+    requests.exceptions.ChunkedEncodingError,
+)
+
 
 def _env(name: str) -> str:
     value = os.getenv(name, "").strip()
     if not value:
         raise RuntimeError(f"{name} is not set. Add it to .env first.")
     return value
+
+
+def _tg_post(url, data, *, file_path=None, file_field=None, mime=None,
+             timeout=120, tries=4):
+    """POST to a Telegram Bot API method, retrying on transient network errors and
+    429 rate-limits. The upload file is re-opened on every attempt (a consumed file
+    handle can't be re-sent). Returns the parsed payload on an OK response; raises on
+    a definitive API error or after exhausting retries."""
+    last = None
+    for attempt in range(tries):
+        try:
+            if file_path is not None:
+                with open(file_path, "rb") as fh:
+                    resp = requests.post(
+                        url, data=data,
+                        files={file_field: (Path(file_path).name, fh, mime)},
+                        timeout=timeout)
+            else:
+                resp = requests.post(url, data=data, timeout=timeout)
+            payload = resp.json()
+            if payload.get("ok"):
+                return payload
+            # Telegram answered but rejected the request. 429 = rate-limited → wait and
+            # retry; any other API error is not transient → raise immediately.
+            if resp.status_code == 429 or payload.get("error_code") == 429:
+                wait = (payload.get("parameters") or {}).get("retry_after", 2)
+                last = RuntimeError(json.dumps(payload))
+                time.sleep(min(wait, 30) + 1)
+                continue
+            raise RuntimeError(json.dumps(payload, indent=2))
+        except _RETRIABLE as exc:
+            last = exc
+            if attempt < tries - 1:
+                time.sleep(2 * (attempt + 1))  # 2s, 4s, 6s backoff
+    raise RuntimeError(f"Telegram POST failed after {tries} attempts: {last}")
 
 
 def send_photo(image_path, caption, callback_data):
@@ -34,21 +78,19 @@ def send_photo(image_path, caption, callback_data):
         ]]
     }
     data = {"chat_id": chat_id, "caption": caption, "reply_markup": json.dumps(keyboard)}
-    with image_path.open("rb") as fh:
-        files = {"photo": (image_path.name, fh, "image/png")}
-        resp = requests.post(url, data=data, files=files, timeout=120)
-    payload = resp.json()
-    if not payload.get("ok"):
-        raise RuntimeError(json.dumps(payload, indent=2))
-    return payload
+    return _tg_post(url, data, file_path=image_path, file_field="photo",
+                    mime="image/png", timeout=120)
 
 
 def send_notice(text):
-    """Plain informational message (no approve/reject buttons)."""
+    """Plain informational message (no approve/reject buttons). Best-effort."""
     token = _env("TELEGRAM_BOT_TOKEN")
     chat_id = _env("TELEGRAM_CHAT_ID")
     url = f"https://api.telegram.org/bot{token}/sendMessage"
-    requests.post(url, data={"chat_id": chat_id, "text": text[:4000]}, timeout=60)
+    try:
+        _tg_post(url, {"chat_id": chat_id, "text": text[:4000]}, timeout=60, tries=2)
+    except Exception as exc:
+        print(f"send_notice failed (non-fatal): {exc}")
 
 
 def send_message(text, callback_data):
@@ -63,11 +105,7 @@ def send_message(text, callback_data):
     }
     data = {"chat_id": chat_id, "text": text[:4000],
             "reply_markup": json.dumps(keyboard)}
-    resp = requests.post(url, data=data, timeout=60)
-    payload = resp.json()
-    if not payload.get("ok"):
-        raise RuntimeError(json.dumps(payload, indent=2))
-    return payload
+    return _tg_post(url, data, timeout=60)
 
 
 def send_video(video_path, caption, callback_data):
@@ -86,13 +124,8 @@ def send_video(video_path, caption, callback_data):
     }
     data = {"chat_id": chat_id, "caption": caption[:1024],
             "reply_markup": json.dumps(keyboard)}
-    with video_path.open("rb") as fh:
-        files = {"video": (video_path.name, fh, "video/mp4")}
-        resp = requests.post(url, data=data, files=files, timeout=300)
-    payload = resp.json()
-    if not payload.get("ok"):
-        raise RuntimeError(json.dumps(payload, indent=2))
-    return payload
+    return _tg_post(url, data, file_path=video_path, file_field="video",
+                    mime="video/mp4", timeout=300)
 
 
 def _latest_output_dir() -> Path:
